@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { PostDetailModal } from './components/PostDetailModal';
+import { FALLBACK_POSTS } from './data/fallbackPosts';
 import type { AgencyProfile, BlogPostItem, BlogPostsResponse } from './types';
 
 const HERO_IMAGE_URL = '/src/assets/images/hero_knowledge_center_1796894945372.jpg';
@@ -151,72 +152,186 @@ export default function App() {
   const loadAgencyProfile = useCallback(async () => {
     try {
       const response = await fetch('/api/agency-profile');
-      if (!response.ok) return;
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('application/json')) return;
       const data = (await response.json()) as AgencyProfile;
-      setProfile(data);
+      if (data && data.name) {
+        setProfile(data);
+      }
     } catch {
       // Fallback to verified INITIAL_PROFILE
     }
   }, []);
 
-  const loadBlogPosts = useCallback(async (forceRefresh = false, silent = false) => {
-    if (forceRefresh && !silent) {
-      setRefreshing(true);
-    } else if (!silent) {
-      setLoadingPosts(true);
-    }
-    if (!silent) {
-      setPostsError(null);
-    }
-
+  const fetchViaRss2Json = useCallback(async (): Promise<BlogPostsResponse | null> => {
     try {
-      const endpoint = forceRefresh ? '/api/blog-posts?refresh=true' : '/api/blog-posts';
-      const response = await fetch(endpoint, { cache: 'no-store' });
-      const data = (await response.json()) as BlogPostsResponse;
-
-      if (!response.ok && (!data.posts || data.posts.length === 0)) {
-        throw new Error(data.error || '블로그 글을 불러오지 못했습니다.');
+      const rssUrl = encodeURIComponent('https://rss.blog.naver.com/kimpo_no1.xml');
+      const res = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${rssUrl}`, {
+        cache: 'no-store',
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) return null;
+      const data = (await res.json()) as {
+        status?: string;
+        items?: Array<{
+          title?: string;
+          link?: string;
+          guid?: string;
+          pubDate?: string;
+          description?: string;
+          content?: string;
+          thumbnail?: string;
+          categories?: string[];
+        }>;
+      };
+      if (data.status !== 'ok' || !Array.isArray(data.items) || data.items.length === 0) {
+        return null;
       }
 
-      setPosts(data.posts || []);
-      setCategories(data.categories || []);
-      setSyncedAt(data.syncedAt);
-      if (data.error && !silent) {
-        setPostsError(data.error);
-      }
-    } catch (err) {
-      if (!silent) {
-        setPostsError(
-          err instanceof Error
-            ? err.message
-            : '네이버 블로그 RSS 연동 중 오류가 발생했습니다.',
-        );
-      }
-    } finally {
-      if (!silent) {
-        setLoadingPosts(false);
-        setRefreshing(false);
-      }
+      const mapped: BlogPostItem[] = data.items.map((item, idx) => {
+        const rawLink = item.link || 'https://blog.naver.com/kimpo_no1';
+        const logMatch = (item.guid || rawLink).match(/kimpo_no1\/(\d+)/);
+        const id = logMatch?.[1] || `rss-${idx}`;
+        const cleanLink = logMatch?.[1]
+          ? `https://blog.naver.com/kimpo_no1/${logMatch[1]}`
+          : rawLink;
+
+        const rawHtml = item.description || item.content || '';
+        const imgMatch = rawHtml.match(/<img[^>]+src=["']([^"']+)["']/i);
+        const thumbnail = item.thumbnail || imgMatch?.[1] || null;
+        const summaryText = rawHtml
+          .replace(/<img[^>]*>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/[━─═✨✔▶■◆●★☆]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const summary =
+          summaryText.length > 185 ? `${summaryText.slice(0, 182).trim()}...` : summaryText;
+
+        const parsedDate = item.pubDate ? new Date(item.pubDate.replace(' ', 'T') + '+09:00') : null;
+        const formattedDate =
+          parsedDate && !Number.isNaN(parsedDate.getTime())
+            ? `${parsedDate.getFullYear()}.${String(parsedDate.getMonth() + 1).padStart(2, '0')}.${String(parsedDate.getDate()).padStart(2, '0')}`
+            : (item.pubDate || '').slice(0, 10).replace(/-/g, '.');
+
+        return {
+          id,
+          title: item.title || '제목 없음',
+          link: cleanLink,
+          category: item.categories?.[0] || '블로그 소식',
+          summary,
+          thumbnail,
+          pubDate: item.pubDate || '',
+          formattedDate,
+          tags: (item.categories || []).slice(0, 6),
+        };
+      });
+
+      return {
+        posts: mapped,
+        categories: Array.from(new Set(mapped.map((p) => p.category).filter(Boolean))),
+        syncedAt: new Date().toISOString(),
+        sourceUrl: 'https://blog.naver.com/kimpo_no1',
+      };
+    } catch {
+      return null;
     }
   }, []);
 
-  useEffect(() => {
-    loadAgencyProfile();
-    loadBlogPosts(false);
-
-    const eventSource = new EventSource('/api/blog-stream');
-    eventSource.addEventListener('posts-updated', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent).data) as BlogPostsResponse;
-        if (Array.isArray(data.posts)) {
-          setPosts(data.posts);
-          setCategories(data.categories || []);
-          setSyncedAt(data.syncedAt);
-          setPostsError(null);
-        }
-      } catch {
-        // Ignore malformed SSE payload
+  const loadBlogPosts = useCallback(
+    async (forceRefresh = false, silent = false): Promise<boolean> => {
+      if (forceRefresh && !silent) {
+        setRefreshing(true);
+      } else if (!silent) {
+        setLoadingPosts(true);
       }
+      if (!silent) {
+        setPostsError(null);
+      }
+
+      let supportsSse = false;
+
+      try {
+        const endpoint = forceRefresh ? '/api/blog-posts?refresh=true' : '/api/blog-posts';
+        const response = await fetch(endpoint, { cache: 'no-store' });
+        const contentType = response.headers.get('content-type') || '';
+
+        if (response.ok && contentType.includes('application/json')) {
+          supportsSse = response.headers.get('X-Blog-Stream') === 'sse';
+          const data = (await response.json()) as BlogPostsResponse;
+          if (Array.isArray(data.posts) && data.posts.length > 0) {
+            setPosts(data.posts);
+            setCategories(data.categories || []);
+            setSyncedAt(data.syncedAt);
+            return supportsSse;
+          }
+        }
+
+        // Static-host fallback (e.g., Netlify static drop without serverless functions)
+        const rssFallback = await fetchViaRss2Json();
+        if (rssFallback && rssFallback.posts.length > 0) {
+          setPosts(rssFallback.posts);
+          setCategories(rssFallback.categories);
+          setSyncedAt(rssFallback.syncedAt);
+          return false;
+        }
+
+        // Final bundled safety snapshot so UI never fails with JSON/404 errors
+        setPosts((prev) => (prev.length > 0 ? prev : FALLBACK_POSTS));
+        setCategories((prev) =>
+          prev.length > 0
+            ? prev
+            : Array.from(new Set(FALLBACK_POSTS.map((p) => p.category))),
+        );
+        setSyncedAt((prev) => prev || new Date().toISOString());
+        return false;
+      } catch {
+        const rssFallback = await fetchViaRss2Json();
+        if (rssFallback && rssFallback.posts.length > 0) {
+          setPosts(rssFallback.posts);
+          setCategories(rssFallback.categories);
+          setSyncedAt(rssFallback.syncedAt);
+          return false;
+        }
+
+        setPosts((prev) => (prev.length > 0 ? prev : FALLBACK_POSTS));
+        setCategories((prev) =>
+          prev.length > 0
+            ? prev
+            : Array.from(new Set(FALLBACK_POSTS.map((p) => p.category))),
+        );
+        return false;
+      } finally {
+        if (!silent) {
+          setLoadingPosts(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [fetchViaRss2Json],
+  );
+
+  useEffect(() => {
+    let eventSource: EventSource | null = null;
+    let isMounted = true;
+
+    loadAgencyProfile();
+    loadBlogPosts(false).then((supportsSse) => {
+      if (!isMounted || !supportsSse) return;
+      eventSource = new EventSource('/api/blog-stream');
+      eventSource.addEventListener('posts-updated', (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as BlogPostsResponse;
+          if (Array.isArray(data.posts)) {
+            setPosts(data.posts);
+            setCategories(data.categories || []);
+            setSyncedAt(data.syncedAt);
+            setPostsError(null);
+          }
+        } catch {
+          // Ignore malformed SSE payload
+        }
+      });
     });
 
     const handleVisibilityChange = () => {
@@ -233,11 +348,23 @@ export default function App() {
     }, 60 * 1000);
 
     return () => {
-      eventSource.close();
+      isMounted = false;
+      eventSource?.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearInterval(fallbackInterval);
     };
   }, [loadAgencyProfile, loadBlogPosts]);
+
+  useEffect(() => {
+    if (posts.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const targetPostId = params.get('post');
+    if (!targetPostId) return;
+    const matched = posts.find((item) => item.id === targetPostId);
+    if (matched) {
+      setActivePost(matched);
+    }
+  }, [posts]);
 
   const filteredPosts = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -280,81 +407,121 @@ export default function App() {
     event.preventDefault();
     setInquiryFeedback(null);
     setLastSmsPayload(null);
+
+    const trimmedName = inquiryName.trim();
+    const trimmedPhone = inquiryPhone.trim();
+    const trimmedMessage = inquiryMessage.trim();
+    const trimmedProperty = propertyTitle.trim();
+
+    if (trimmedName.length < 2) {
+      setInquiryFeedback({ type: 'error', text: '성함을 2자 이상 입력해 주세요.' });
+      return;
+    }
+    const phoneDigits = trimmedPhone.replace(/[^\d]/g, '');
+    if (phoneDigits.length < 9 || phoneDigits.length > 12) {
+      setInquiryFeedback({
+        type: 'error',
+        text: '연락 가능한 전화번호를 정확히 입력해 주세요.',
+      });
+      return;
+    }
+    if (trimmedMessage.length < 5) {
+      setInquiryFeedback({
+        type: 'error',
+        text: '문의 내용을 5자 이상 간단히 작성해 주세요.',
+      });
+      return;
+    }
+
     setSubmittingInquiry(true);
+
+    const defaultRecipient = profile.mobile || '010-3980-8972';
+    const defaultSmsBody = [
+      '[경동미르웰부동산 상담문의]',
+      `구분: ${inquiryType}`,
+      `성함: ${trimmedName}`,
+      `연락처: ${trimmedPhone}`,
+      trimmedProperty ? `관심매물: ${trimmedProperty}` : '',
+      `내용: ${trimmedMessage}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let recipient = defaultRecipient;
+    let smsBody = defaultSmsBody;
+    let serverSmsDispatched = false;
+    let confirmationText = `${defaultRecipient} 번호로 문자 전송 창이 열립니다. PC 환경에서는 아래 버튼이나 내용 복사를 이용해 주세요.`;
 
     try {
       const response = await fetch('/api/inquiries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: inquiryName,
-          phone: inquiryPhone,
+          name: trimmedName,
+          phone: trimmedPhone,
           inquiryType,
-          propertyTitle,
-          message: inquiryMessage,
+          propertyTitle: trimmedProperty,
+          message: trimmedMessage,
         }),
       });
 
-      const data = (await response.json()) as {
-        ok?: boolean;
-        error?: string;
-        smsRecipient?: string;
-        smsBody?: string;
-        serverSmsDispatched?: boolean;
-        confirmationMessage?: string;
-      };
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await response.json()) as {
+          ok?: boolean;
+          error?: string;
+          smsRecipient?: string;
+          smsBody?: string;
+          serverSmsDispatched?: boolean;
+          confirmationMessage?: string;
+        };
 
-      if (!response.ok || !data.ok) {
-        setInquiryFeedback({
-          type: 'error',
-          text: data.error || '입력 내용을 다시 확인해 주세요.',
-        });
-        return;
+        if (!response.ok || !data.ok) {
+          setInquiryFeedback({
+            type: 'error',
+            text: data.error || '입력 내용을 다시 확인해 주세요.',
+          });
+          return;
+        }
+
+        recipient = data.smsRecipient || defaultRecipient;
+        smsBody = data.smsBody || defaultSmsBody;
+        serverSmsDispatched = Boolean(data.serverSmsDispatched);
+        confirmationText = data.confirmationMessage || confirmationText;
       }
-
-      const recipient = data.smsRecipient || profile.mobile || '010-3980-8972';
-      const smsBody =
-        data.smsBody ||
-        `[경동미르웰부동산 상담문의]\n구분: ${inquiryType}\n성함: ${inquiryName}\n연락처: ${inquiryPhone}\n${
-          propertyTitle ? `관심매물: ${propertyTitle}\n` : ''
-        }내용: ${inquiryMessage}`;
-      const smsHref = buildSmsHref(recipient, smsBody);
-
-      setLastSmsPayload({
-        href: smsHref,
-        body: smsBody,
-        recipient,
-        serverSmsDispatched: Boolean(data.serverSmsDispatched),
-      });
-
-      setInquiryFeedback({
-        type: 'success',
-        text:
-          data.confirmationMessage ||
-          `${recipient} 번호로 문자 전송 창이 열립니다.`,
-      });
-
-      if (!data.serverSmsDispatched) {
-        const link = document.createElement('a');
-        link.href = smsHref;
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      }
-
-      setInquiryName('');
-      setInquiryPhone('');
-      setPropertyTitle('');
-      setInquiryMessage('');
     } catch {
-      setInquiryFeedback({
-        type: 'error',
-        text: '네트워크 오류로 접수가 완료되지 않았습니다. 대표전화(031-990-2424) 또는 010-3980-8972로 문자·전화 문의해 주세요.',
-      });
+      // Static hosting without /api/inquiries continues seamlessly with client-side SMS launch
     } finally {
       setSubmittingInquiry(false);
     }
+
+    const smsHref = buildSmsHref(recipient, smsBody);
+
+    setLastSmsPayload({
+      href: smsHref,
+      body: smsBody,
+      recipient,
+      serverSmsDispatched,
+    });
+
+    setInquiryFeedback({
+      type: 'success',
+      text: confirmationText,
+    });
+
+    if (!serverSmsDispatched) {
+      const link = document.createElement('a');
+      link.href = smsHref;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+
+    setInquiryName('');
+    setInquiryPhone('');
+    setPropertyTitle('');
+    setInquiryMessage('');
   };
 
   const naverMapSearchUrl = `https://map.naver.com/p/search/${encodeURIComponent(

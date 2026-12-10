@@ -335,6 +335,7 @@ async function startServer() {
 
   app.get('/api/blog-posts', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Blog-Stream', 'sse');
     try {
       const refresh = req.query.refresh === 'true';
       const { posts, syncedAt } = await fetchLiveBlogPosts(refresh);
@@ -512,6 +513,104 @@ async function startServer() {
         ? `${INQUIRY_SMS_NUMBER} 번호로 상담 문의 문자가 자동 전송되었습니다.`
         : `상담 문의가 접수되었으며 ${INQUIRY_SMS_NUMBER} 번호로 문자 전송 창이 열립니다. PC 환경에서는 아래 버튼이나 내용 복사를 이용해 주세요.`,
     });
+  });
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    res.type('text/plain; charset=utf-8');
+    res.send(
+      [
+        'User-agent: *',
+        'Allow: /',
+        '',
+        'User-agent: Yeti',
+        'Allow: /',
+        '',
+        `Sitemap: ${baseUrl}/sitemap.xml`,
+      ].join('\n'),
+    );
+  });
+
+  app.get('/sitemap.xml', async (req, res) => {
+    const baseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const today = new Date().toISOString().split('T')[0];
+
+    let posts: BlogPostItem[] = cachedPosts?.data ?? [];
+    try {
+      const result = await fetchLiveBlogPosts(false);
+      posts = result.posts;
+    } catch {
+      // Fallback to cached posts if upstream RSS is temporarily unavailable
+    }
+
+    const postUrls = posts.slice(0, 20).map((post) => {
+      const parsed = post.pubDate ? new Date(post.pubDate) : null;
+      const lastmod =
+        parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString().split('T')[0] : today;
+      return `  <url>
+    <loc>${baseUrl}/?post=${encodeURIComponent(post.id)}</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>`;
+    });
+
+    res.type('application/xml; charset=utf-8');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>${baseUrl}/</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+${postUrls.join('\n')}
+</urlset>`,
+    );
+  });
+
+  app.get('/rss.xml', async (req, res) => {
+    const baseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const escapeCdata = (text: string) => text.replace(/\]\]>/g, ']]]]><![CDATA[>');
+
+    let posts: BlogPostItem[] = cachedPosts?.data ?? [];
+    try {
+      const result = await fetchLiveBlogPosts(false);
+      posts = result.posts;
+    } catch {
+      // Fallback to cached posts
+    }
+
+    const itemsXml = posts.slice(0, 20).map((post) => {
+      const itemLink = `${baseUrl}/?post=${encodeURIComponent(post.id)}`;
+      const pubDate = post.pubDate || new Date().toUTCString();
+      return `    <item>
+      <title><![CDATA[${escapeCdata(post.title)}]]></title>
+      <link>${itemLink}</link>
+      <guid isPermaLink="true">${itemLink}</guid>
+      <category><![CDATA[${escapeCdata(post.category)}]]></category>
+      <author>${DEFAULT_PROFILE.email} (${DEFAULT_PROFILE.ceo})</author>
+      <description><![CDATA[${escapeCdata(post.summary)}]]></description>
+      <pubDate>${pubDate}</pubDate>
+    </item>`;
+    });
+
+    res.type('application/rss+xml; charset=utf-8');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title><![CDATA[${DEFAULT_PROFILE.name} | 김포 장기동 지식산업센터 경동미르웰부동산]]></title>
+    <link>${baseUrl}/</link>
+    <atom:link href="${baseUrl}/rss.xml" rel="self" type="application/rss+xml" />
+    <description><![CDATA[김포 장기동 지식산업센터 경동미르웰부동산입니다. 경기도 김포부동산, 장기동부동산, 김포사무실, 지식산업센터사무실, 구래동·운양동 사무실 및 상가·창고 매매·임대 소식.]]></description>
+    <language>ko</language>
+    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
+${itemsXml.join('\n')}
+  </channel>
+</rss>`,
+    );
   });
 
   if (process.env.NODE_ENV !== 'production') {
