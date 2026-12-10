@@ -1,0 +1,6 @@
+{
+  "name": "김포 경동미르웰공인중개사사무소",
+  "description": "김포 지식산업센터·사무실·상가·창고 전문 경동미르웰공인중개사사무소 공식 홈페이지 및 네이버 블로그 실시간 매물 연동",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
