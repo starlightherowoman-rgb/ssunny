@@ -16,7 +16,7 @@ import { PostDetailModal } from './components/PostDetailModal';
 import { FALLBACK_POSTS } from './data/fallbackPosts';
 import type { AgencyProfile, BlogPostItem, BlogPostsResponse } from './types';
 
-const HERO_IMAGE_URL = '/src/assets/images/hero_knowledge_center_1796894945372.jpg';
+const HERO_IMAGE_URL = '/assets/aistudio/1785102407_QK8xztLg_e749060b59b97b85f9fff7e934d7811105790ae7_9cc9a4a5.jpg';
 const OFFICE_IMAGE_URL = '/src/assets/images/warehouse_office_space_1796894944446.jpg';
 
 const INITIAL_PROFILE: AgencyProfile = {
@@ -677,8 +677,8 @@ export default function App() {
                 <div className="h-full overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
                   <img
                     src={HERO_IMAGE_URL}
-                    alt="김포 장기동 지식산업센터 현대식 유리 외관 전경"
-                    className="aspect-[16/10] w-full object-cover lg:aspect-auto lg:h-full"
+                    alt="김포 장기동 경동미르웰시티 지식산업센터 외관 전경"
+                    className="aspect-[16/10] w-full object-cover object-center lg:aspect-auto lg:h-full"
                   />
                 </div>
               </div>
